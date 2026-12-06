@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.1
+
+- Fixed the cron scheduler spinning in a tight loop, and logging an error
+  on every pass, when a stored schedule could no longer be enqueued. The
+  broken entry stays due, and the scheduler was retrying it immediately
+  rather than waiting. It now waits a second between attempts, so a
+  broken entry costs one error log a second until it's fixed or removed,
+  and the rest of the schedule carries on around it.
+- Cron expressions are parsed more strictly, after an upgrade of the
+  cron library. Weekday names (`MON`…`SUN`) are now only accepted in the
+  day-of-week field, and month names (`JAN`…`DEC`) only in the month
+  field: `0 0 * * jan` used to run on Mondays, and is now rejected. A
+  bare `L` in the day-of-week field, which never matched anything, is
+  rejected too. `SUN-SUN` now means Sundays only, rather than every day.
+  Installing a schedule that uses any of these now fails with a `400`,
+  and one already stored by an earlier version is logged and skipped, as
+  described above.
+
 ## 0.9.0
 
 This is the web UI release. Zizq now comes with a web UI for watching

@@ -17,6 +17,11 @@ use crate::license::Feature;
 use crate::state::AppState;
 use crate::store::{Store, StoreEvent};
 
+/// How long to wait before another pass after one that failed or had to
+/// skip an entry. An entry that cannot be promoted stays due, so without
+/// a pause the next pass would start immediately and fail the same way.
+const RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Run the cron scheduler loop until the shutdown signal is received.
 ///
 /// The license is checked before promoting each batch of due entries.
@@ -59,14 +64,20 @@ pub async fn run(state: Arc<AppState>, clock: impl Fn() -> u64, mut shutdown: wa
         // Process any entries that are due now.
         if let Some(due_at) = next_due {
             if due_at <= now {
-                if let Err(e) = process_due_entries(&store, &clock).await {
-                    tracing::error!(%e, "cron scheduler: error processing due entries");
+                let back_off = match process_due_entries(&store, &clock).await {
+                    Ok(skipped) => skipped > 0,
+                    Err(e) => {
+                        tracing::error!(%e, "cron scheduler: error processing due entries");
+                        true
+                    }
+                };
+                if back_off {
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        _ = tokio::time::sleep(RETRY_BACKOFF) => {}
                         _ = shutdown.changed() => break,
                     }
                 }
-                // Loop immediately to check for more due entries.
+                // Loop to check for more due entries.
                 continue;
             }
         }
@@ -108,12 +119,16 @@ pub async fn run(state: Arc<AppState>, clock: impl Fn() -> u64, mut shutdown: wa
 }
 
 /// Process all due cron entries and enqueue their jobs.
+///
+/// Returns the number of entries that failed and were skipped. Those
+/// entries are still due, so the caller should wait before another pass.
 async fn process_due_entries(
     store: &Store,
     clock: &impl Fn() -> u64,
-) -> Result<(), crate::store::StoreError> {
+) -> Result<usize, crate::store::StoreError> {
     let now = clock();
     let due = store.next_due_cron_entries(now);
+    let mut skipped = 0;
 
     for (_, group, entry_name) in due {
         match store.promote_cron_entry(&group, &entry_name, clock()).await {
@@ -140,11 +155,12 @@ async fn process_due_entries(
                     %e,
                     "failed to enqueue cron job, skipping entry"
                 );
+                skipped += 1;
             }
         }
     }
 
-    Ok(())
+    Ok(skipped)
 }
 
 #[cfg(test)]
@@ -287,9 +303,10 @@ mod tests {
         clock.store(due_at + 1, Ordering::Relaxed);
 
         // The pass itself succeeds — the broken entry is logged and skipped.
-        process_due_entries(&store, &clock_fn(&clock))
+        let skipped = process_due_entries(&store, &clock_fn(&clock))
             .await
             .unwrap();
+        assert_eq!(skipped, 1);
 
         let jobs = store
             .list_jobs(ListJobsOptions::new().queues(["cron-q".to_string()].into()))
@@ -310,6 +327,70 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(healthy.last_enqueue_at, Some(due_at + 1));
+    }
+
+    /// An entry that stays due because it cannot be promoted must not
+    /// make the scheduler spin. Each pass reads the clock, so with time
+    /// frozen the number of reads is a direct count of passes: a
+    /// scheduler that waits between attempts makes a handful, one that
+    /// re-runs the pass immediately makes one per chance it gets.
+    #[tokio::test(start_paused = true)]
+    async fn unpromotable_entry_does_not_spin_the_scheduler() {
+        let store = test_store();
+        let (clock, _) = test_clock();
+        let state = test_state(store.clone(), &clock);
+        *state.license.write().unwrap() = pro_license();
+
+        let t = clock.load(Ordering::Relaxed);
+
+        store
+            .replace_cron_group(
+                "default",
+                ReplaceCronGroupOptions {
+                    paused: None,
+                    timezone: None,
+                    entries: vec![cron_entry("e1", "* * * * *")],
+                },
+                t,
+            )
+            .await
+            .unwrap();
+
+        store
+            .set_cron_expression_unvalidated("default", "e1", "not a cron expression")
+            .await
+            .unwrap();
+
+        let due_at = store
+            .get_cron_entry("default", "e1")
+            .await
+            .unwrap()
+            .unwrap()
+            .next_enqueue_at
+            .unwrap();
+        clock.store(due_at + 1, Ordering::Relaxed);
+
+        let reads = Arc::new(AtomicU64::new(0));
+        let counting_clock = {
+            let reads = Arc::clone(&reads);
+            let inner = clock_fn(&clock);
+            move || {
+                reads.fetch_add(1, Ordering::Relaxed);
+                inner()
+            }
+        };
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(());
+        tokio::spawn(run(state.clone(), counting_clock, shutdown_rx));
+
+        yield_scheduler().await;
+
+        let passes = reads.load(Ordering::Relaxed);
+        assert!(
+            passes < 20,
+            "scheduler read the clock {passes} times with time frozen; \
+             it is retrying the unpromotable entry in a tight loop"
+        );
     }
 
     #[tokio::test(start_paused = true)]
