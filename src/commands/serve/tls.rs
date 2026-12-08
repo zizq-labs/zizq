@@ -57,8 +57,7 @@ pub fn build_server_config(
     let certs = load_certs(cert_path)?;
     let key = load_private_key(key_path)?;
 
-    let provider: Arc<rustls::crypto::CryptoProvider> =
-        Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::crypto_provider());
 
     let builder = if let Some(ca_path) = client_ca_path {
         let ca_certs = load_certs(ca_path)?;
