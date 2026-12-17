@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.2
+
+- Updated dependencies, including fixes for upstream security
+  advisories. There are no behaviour changes.
+
 ## 0.9.1
 
 - Fixed the cron scheduler spinning in a tight loop, and logging an error
