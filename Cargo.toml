@@ -64,7 +64,7 @@ windows-sys = { version = "0.101", features = ["Win32_Networking_WinSock"] }
 #
 # Windows keeps its system allocator.
 [target.'cfg(any(target_env = "musl", target_os = "macos"))'.dependencies]
-mimalloc = "0.1"
+mimalloc = "3.7"
 
 [build-dependencies]
 flate2 = "1"
